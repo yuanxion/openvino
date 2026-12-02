@@ -349,6 +349,7 @@ public:
     bool can_share_buffer() const { return _can_share_buffer; }
     bool is_constant() const { return _is_constant; }
     bool needs_completion_event() const { return _needs_completion_event; }
+    void require_completion_event() { _needs_completion_event = true; }
     bool has_unfused_subgraph() const { return (_unfused_subgraph != nullptr); }
     bool use_unfused_subgraph() const { return _use_unfused_subgraph; }
     bool has_node() const { return _node != nullptr; }
