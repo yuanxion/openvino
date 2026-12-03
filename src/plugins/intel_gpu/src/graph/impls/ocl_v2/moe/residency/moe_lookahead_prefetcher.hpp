@@ -11,6 +11,7 @@
 #include "intel_gpu/runtime/event.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/stream.hpp"
 
 namespace cldnn {
 class engine;
@@ -33,10 +34,13 @@ struct PrefetchTask {
 
 class ExpertPrefetcher {
 public:
-    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
+    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream = nullptr);
     ~ExpertPrefetcher();
     ExpertPrefetcher(const ExpertPrefetcher&) = delete;
     ExpertPrefetcher& operator=(const ExpertPrefetcher&) = delete;
+
+    // Waits for uploads on the host; returns false when the caller must enqueue a device barrier instead
+    bool wait_for_uploads_on_host(const std::vector<cldnn::event::ptr>& events) const;
 
     void bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider);
     cldnn::event::ptr make_ready_event();

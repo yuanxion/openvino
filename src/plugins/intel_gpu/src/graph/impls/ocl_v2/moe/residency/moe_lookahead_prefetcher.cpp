@@ -129,12 +129,16 @@ struct ExpertPrefetcher::State {
         std::vector<cldnn::event::ptr> events;
     };
 
-    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
+    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
+        : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
         workers.resize(worker_count());
         const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
         pipeline_uploads = pipeline != nullptr && std::string_view(pipeline) == "1";
+        // Debug: OV_GPU_LES_SHARED_UPLOAD_QUEUE=1 uploads on the compute queue, as before the upload streams were isolated
+        const auto* shared = std::getenv("OV_GPU_LES_SHARED_UPLOAD_QUEUE");
+        shares_compute_queue = compute_stream && shared != nullptr && std::string_view(shared) == "1";
         for (auto& worker : workers) {
-            worker.dma = moe_otd::create_copy_stream(engine, config);
+            worker.dma = shares_compute_queue ? compute_stream : moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
                 chunk.memory = engine.allocate_memory(
                     cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(moe_otd::LookaheadStagingPool::chunk_bytes)}},
@@ -562,6 +566,7 @@ struct ExpertPrefetcher::State {
 
     std::shared_ptr<Wakeup> wakeup = std::make_shared<Wakeup>();
     bool pipeline_uploads = false;
+    bool shares_compute_queue = false;
     cl::Context context;
     std::unordered_map<OffloadExpertWeightProvider*, std::shared_ptr<Binding>> bindings;
     std::deque<Job> demand;
@@ -582,9 +587,27 @@ struct ExpertPrefetcher::State {
     std::vector<Worker> workers;
 };
 
-ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : m_state(std::make_unique<State>(engine, config)) {}
+ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
+    : m_state(std::make_unique<State>(engine, config, std::move(compute_stream))) {}
 
 ExpertPrefetcher::~ExpertPrefetcher() = default;
+
+bool ExpertPrefetcher::wait_for_uploads_on_host(const std::vector<cldnn::event::ptr>& events) const {
+    static const bool device_barrier = [] {
+        const auto* value = std::getenv("OV_GPU_LES_DEVICE_UPLOAD_BARRIER");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    const bool wait_on_host = m_state->shares_compute_queue || !device_barrier;
+    if (wait_on_host && !events.empty()) {
+        if (m_state->shares_compute_queue) {
+            m_state->workers.front().dma->flush();
+        }
+        for (const auto& event : events) {
+            event->wait();
+        }
+    }
+    return wait_on_host;
+}
 
 void ExpertPrefetcher::bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider) {
     OPENVINO_ASSERT(provider && provider->_resident, "Lookahead provider must be bound to partial buffers");
