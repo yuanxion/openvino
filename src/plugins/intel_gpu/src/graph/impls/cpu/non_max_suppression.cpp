@@ -11,6 +11,7 @@
 #include <vector>
 #include <queue>
 #include <algorithm>
+#include <optional>
 #include <tuple>
 
 namespace cldnn {
@@ -137,8 +138,20 @@ vector2D<bounding_box> load_boxes_impl(stream& stream,
     auto boxes_num = logical_layout.feature();
     result.resize(batch_size);
 
-    mem_lock<T, mem_lock_type::read> boxes_lock(mem, stream);
-    auto ptr = boxes_lock.data();
+    std::optional<mem_lock<T, mem_lock_type::read>> boxes_lock;
+    const T* ptr = nullptr;
+#ifdef _WIN32
+    std::vector<T> host_copy;
+    if (mem->size() != 0 && mem->get_allocation_type() == allocation_type::usm_host &&
+        mem->get_engine()->runtime_type() == runtime_types::ocl) {
+        host_copy.resize(mem->size() / sizeof(T));
+        mem->copy_to(stream, host_copy.data(), true);
+        ptr = host_copy.data();
+    }
+#endif
+    if (ptr == nullptr) {
+        ptr = boxes_lock.emplace(mem, stream).data();
+    }
     const bfy_offsets offset(logical_layout);
 
     for (int64_t bi = 0; bi < batch_size; ++bi) {
