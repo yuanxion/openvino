@@ -197,8 +197,8 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
             EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
         };
 
-        const auto verify_batch = [&](const std::vector<uint32_t>& experts) {
-            const auto lease = provider.try_acquire_simultaneous(experts, inputs, slots, stream);
+        const auto verify_batch = [&](const std::vector<uint32_t>& experts, const OffloadExpertWeightProvider::BeforeMissLoad& before_load) {
+            const auto lease = provider.try_acquire_simultaneous(experts, inputs, slots, stream, before_load);
             ASSERT_TRUE(lease.has_value());
             ASSERT_EQ(lease->size(), experts.size());
             ASSERT_NE((*lease)[0], (*lease)[1]);
@@ -208,8 +208,25 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
                 verify_slot(experts[index], (*lease)[index]);
             }
         };
-        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 2, 1}));
-        ASSERT_NO_FATAL_FAILURE(verify_batch({3, 0, 3}));
+        const auto unexpected_split = [](const auto&, const auto&) {
+            ADD_FAILURE() << "Expected a single pass";
+        };
+        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 2, 1}, unexpected_split));
+        size_t split_count = 0;
+        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 3, 1}, [&](const auto& assigned, const auto& misses) {
+            ++split_count;
+            ASSERT_EQ(assigned.size(), 3U);
+            ASSERT_EQ(assigned[0], assigned[2]);
+            ASSERT_EQ(misses.size(), 1U);
+            EXPECT_EQ(misses.front().first, 3U);
+            EXPECT_EQ(misses.front().second, assigned[1]);
+            verify_slot(1, assigned[0]);
+            verify_slot(2, assigned[1]);
+        }));
+        EXPECT_EQ(split_count, 1U);
+        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 3, 1}, unexpected_split));
+        EXPECT_FALSE(provider.try_acquire_simultaneous({1, 3, 0}, inputs, slots, stream, unexpected_split));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({3, 0, 3}, {}));
 
         const uint32_t expert = 1;
         const auto slot = provider.acquire_one(expert, inputs, slots, stream);

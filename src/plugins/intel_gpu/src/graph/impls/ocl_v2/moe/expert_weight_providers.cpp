@@ -106,6 +106,14 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
                                                                                      const RoutedWeightViews& inputs,
                                                                                      const RoutedWeightViews& slot_buffers,
                                                                                      cldnn::stream& stream) {
+    return try_acquire_simultaneous(experts, inputs, slot_buffers, stream, {});
+}
+
+std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultaneous(const std::vector<uint32_t>& experts,
+                                                                                     const RoutedWeightViews& inputs,
+                                                                                     const RoutedWeightViews& slot_buffers,
+                                                                                     cldnn::stream& stream,
+                                                                                     const BeforeMissLoad& before_miss_load) {
     reset_cache_if_slots_changed(slot_buffers);
 
     if (experts.size() > _capacity && std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _capacity) {
@@ -145,6 +153,9 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     }
 
     if (!misses.empty()) {
+        if (before_miss_load && misses.size() < expert_to_slot.size()) {
+            before_miss_load(slots, misses);
+        }
         moe_otd::fill_weights_memory_batch(stream, _weight_reader, get_sliced_tensors(inputs, slot_buffers), misses);
         for (const auto& miss : misses) {
             _cache->set_filled(miss.second);

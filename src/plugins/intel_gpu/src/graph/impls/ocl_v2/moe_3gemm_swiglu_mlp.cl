@@ -560,6 +560,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 
     if (!is_shared) {
         expert_id = expert_list[token_idx * MAX_TOPK + expert_slot];
+        if (expert_id < 0) {
+            return;
+        }
         // gate, [HIDDEN_SIZE, INTERMEDIATE_SIZE]
         gate_weight = (__global MOE_WEI_DT*)(gate_weight_addr + expert_id * gate_expert_wei_size);
         gate_scale = (__global MOE_SCALE_DT*)(gate_scale_addr + expert_id * expert_scale_size);
@@ -1119,6 +1122,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 
     if (!is_shared) {
         expert_id = expert_list[token_idx * MAX_TOPK + expert_slot];
+        if (expert_id < 0) {
+            return;
+        }
         // down, [INTERMEDIATE_SIZE, HIDDEN_SIZE]
         weight = (__global MOE_WEI_DT*)(down_weight_addr + expert_id * expert_wei_size);
         scales = (__global MOE_SCALE_DT*)(down_scale_addr + expert_id * expert_scale_size);

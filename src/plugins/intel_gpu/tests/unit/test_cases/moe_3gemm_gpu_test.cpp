@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -20,10 +21,10 @@
 #include "../../common/random_generator.hpp"
 #include "../test_utils/test_utils.h"
 #include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "moe_3gemm_fused_inst.h"
 #include "moe_3gemm_test_data.h"
-#include "common_test_utils/common_utils.hpp"
-#include "common_test_utils/test_assertions.hpp"
+#include "ocl_v2/moe/moe_otd_runtime.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -58,16 +59,23 @@ protected:
     }
 
     // Only the routed weights are streamed from the weights file (partially uploaded constants), scales and zero points stay resident
-    topology build_topology(size_t tokens, bool is_u4, bool shared, size_t capacity) {
+    topology build_topology(size_t tokens,
+                            bool is_u4,
+                            bool shared,
+                            size_t capacity,
+                            size_t expert_count = experts,
+                            size_t routed_count = top_k,
+                            size_t hidden_size = hidden,
+                            size_t intermediate_size = hidden) {
         auto& engine = get_test_engine();
         auto& stream = get_test_stream();
         const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
         const bool use_host_slots = engine.get_device_info().dev_type == device_type::integrated_gpu && engine.supports_allocation(allocation_type::usm_host);
         const auto slot_type = use_host_slots ? allocation_type::usm_host : engine.get_preferred_memory_allocation_type();
         topology topo;
-        topo.add(input_layout("hidden", layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx}));
-        topo.add(input_layout("routing", layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx}));
-        topo.add(input_layout("indices", layout{ov::Shape{1, tokens, top_k}, data_types::i32, format::bfyx}));
+        topo.add(input_layout("hidden", layout{ov::Shape{1, tokens, hidden_size}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("routing", layout{ov::Shape{1, tokens, routed_count}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("indices", layout{ov::Shape{1, tokens, routed_count}, data_types::i32, format::bfyx}));
         std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
 
         weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + ".bin");
@@ -80,24 +88,30 @@ protected:
         };
         for (size_t part = 0; part < (shared ? 2U : 1U); ++part) {
             const bool routed = part == 0;
-            const size_t count = routed ? experts : 1;
+            const size_t count = routed ? expert_count : 1;
             for (size_t projection = 0; projection < 3; ++projection) {
+                const size_t input_size = projection == 2 ? intermediate_size : hidden_size;
+                const size_t output_size = projection == 2 ? hidden_size : intermediate_size;
+                const size_t groups = input_size / hidden;
                 for (size_t kind = 0; kind < 3; ++kind) {
                     const auto type = kind == 1 ? data_types::f16 : weight_type;
-                    const ov::Shape shape = kind == 0 ? ov::Shape{count, hidden, 1, hidden} : ov::Shape{count, hidden, 1};
+                    const ov::Shape shape = kind == 0 ? ov::Shape{count, output_size, groups, hidden} : ov::Shape{count, output_size, groups};
                     const layout full_layout{shape, type, format::bfyx};
                     auto full = engine.allocate_memory(full_layout);
                     if (kind == 1) {
-                        std::vector<ov::float16> scales(count * hidden);
+                        const size_t scales_per_expert = output_size * groups;
+                        std::vector<ov::float16> scales(count * scales_per_expert);
                         for (size_t e = 0; e < count; ++e) {
-                            std::fill_n(scales.begin() + e * hidden, hidden, ov::float16(routed ? routed_scale(e) : 0.01f));
+                            std::fill_n(scales.begin() + (e * scales_per_expert), scales_per_expert, ov::float16(routed ? routed_scale(e) : 0.01F));
                         }
                         set_values(full, scales);
                     } else {
                         std::vector<uint8_t> bytes(full_layout.bytes_count(), 0);
                         const size_t expert_bytes = bytes.size() / count;
                         for (size_t e = 0; e < count; ++e) {
-                            const uint8_t value = kind == 0 ? (routed ? routed_weight(e, projection) : 2) : (routed ? routed_zp(e) : 0);
+                            const uint8_t weight = routed ? routed_weight(e % 12, projection) : 2;
+                            const uint8_t zero_point = routed ? routed_zp(e) : 0;
+                            const uint8_t value = kind == 0 ? weight : zero_point;
                             std::fill_n(bytes.begin() + e * expert_bytes, expert_bytes, pack(value));
                         }
                         set_values(full, bytes);
@@ -124,17 +138,17 @@ protected:
         file.close();
         OPENVINO_ASSERT(!file.fail());
         if (shared) {
-            auto scalar = engine.allocate_memory(layout{ov::PartialShape{1, hidden}, data_types::f16, format::bfyx});
-            set_values(scalar, std::vector<ov::float16>(hidden, ov::float16(0)));
+            auto scalar = engine.allocate_memory(layout{ov::PartialShape{1, hidden_size}, data_types::f16, format::bfyx});
+            set_values(scalar, std::vector<ov::float16>(hidden_size, ov::float16(0)));
             topo.add(data("shared_scalar", scalar));
             inputs.emplace_back("shared_scalar");
         }
 
         MOECompressed::Config config{};
-        config.hidden_size = hidden;
-        config.inter_size = hidden;
-        config.num_expert = experts;
-        config.top_k = top_k;
+        config.hidden_size = hidden_size;
+        config.inter_size = intermediate_size;
+        config.num_expert = expert_count;
+        config.top_k = routed_count;
         config.group_size = hidden;
         config.num_shared_expert = shared ? 1 : 0;
         config.has_zp = true;
@@ -150,7 +164,7 @@ protected:
     }
 
     // Runs `iterations` steps with experts {0, 1} or {2, 3}, so the slots are reloaded, and checks the outputs
-    static void run_and_check(network& net, size_t tokens, bool shared, size_t iterations) {
+    static void run_and_check(network& net, size_t tokens, bool shared, size_t iterations, std::string* output_bits = nullptr) {
         auto& engine = get_test_engine();
         auto& stream = net.get_stream();
         auto input = engine.allocate_memory(layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx});
@@ -159,16 +173,21 @@ protected:
         net.set_input_data("hidden", input);
         net.set_input_data("routing", routing);
         net.set_input_data("indices", indices);
+        constexpr std::pair<size_t, size_t> mixed_routes[] = {{0, 1}, {1, 2}, {3, 2}, {3, 2}, {0, 1}};
+        if (output_bits) {
+            ASSERT_LE(iterations, std::size(mixed_routes));
+        }
         for (size_t iteration = 0; iteration < iterations; ++iteration) {
             SCOPED_TRACE(iteration);
-            const size_t first_expert = iteration % 2 == 1 ? 2 : 0;
+            const size_t default_first = iteration % 2 == 1 ? 2 : 0;
+            const auto [first_expert, second_expert] = output_bits ? mixed_routes[iteration] : std::pair{default_first, default_first + 1};
             const ov::float16 x(0.1f * static_cast<float>(iteration % 3 + 1));
             set_values(input, std::vector<ov::float16>(tokens * hidden, x));
             std::vector<int32_t> ids(tokens * top_k);
             std::vector<ov::float16> routes(tokens * top_k);
             for (size_t t = 0; t < tokens; ++t) {
                 ids[t * top_k] = static_cast<int32_t>(first_expert);
-                ids[t * top_k + 1] = static_cast<int32_t>(first_expert + 1);
+                ids[(t * top_k) + 1] = static_cast<int32_t>(second_expert);
                 routes[t * top_k] = ov::float16(0.25f);
                 routes[t * top_k + 1] = ov::float16(0.75f);
             }
@@ -189,13 +208,16 @@ protected:
                 };
                 return expert_output(w(0), w(1), w(2), routed_scale(e));
             };
-            float expected = 0.25f * routed_output(first_expert) + 0.75f * routed_output(first_expert + 1);
+            float expected = (0.25F * routed_output(first_expert)) + (0.75F * routed_output(second_expert));
             if (shared) {
                 expected += 0.5f * expert_output(2, 2, 2, static_cast<float>(ov::float16(0.01f)));
             }
             ASSERT_EQ(output->get_layout().count(), tokens * hidden);
             for (size_t i = 0; i < tokens * hidden; ++i) {
                 ASSERT_NEAR(static_cast<float>(result[i]), expected, std::abs(expected) * 0.01f + 0.002f) << i;
+                if (output_bits) {
+                    *output_bits += std::to_string(result[i].to_bits()) + ',';
+                }
             }
             mem_lock<ov::float16, mem_lock_type::read> routing_result(routing, stream);
             for (size_t i = 0; i < routes.size(); ++i) {
@@ -218,7 +240,13 @@ TEST_P(moe_3gemm_offload_fallback, one_slot_matches_reference) {
         constant_inputs.push_back(moe_inst->input_memory_ptr(i));
     }
 
-    run_and_check(net, tokens, shared, 3);
+    if (tokens == 1 && capacity == 2) {
+        std::string output_bits;
+        run_and_check(net, tokens, shared, 5, &output_bits);
+        RecordProperty("mixed_route_fp16_bits", output_bits);
+    } else {
+        run_and_check(net, tokens, shared, 3);
+    }
 
     for (size_t i = 3; i < moe_inst->dependencies().size(); ++i) {
         EXPECT_EQ(moe_inst->input_memory_ptr(i), constant_inputs[i - 3]) << "input " << i << " was replaced";
@@ -226,6 +254,75 @@ TEST_P(moe_3gemm_offload_fallback, one_slot_matches_reference) {
 }
 
 class moe_3gemm_offload_streams : public moe_3gemm_offload_fallback {};
+
+class moe_3gemm_offload_split_perf : public moe_3gemm_offload_fallback {};
+
+TEST_F(moe_3gemm_offload_split_perf, top16_ready_sweep) {
+    auto& engine = get_test_engine();
+    auto* perf = ov::intel_gpu::ocl::moe_otd::get_perf_counters();
+    if (!perf || !engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Requires MOE_OTD_PERF_LOG and GPU immad support";
+    }
+    constexpr size_t routed_count = 16;
+    constexpr size_t repetitions = 31;
+    constexpr size_t hidden_size = 2048;
+    constexpr size_t intermediate_size = 512;
+    network net(engine, build_topology(1, true, true, routed_count, 2 * routed_count, routed_count, hidden_size, intermediate_size), get_config());
+    auto& stream = net.get_stream();
+    auto input = engine.allocate_memory(layout{ov::Shape{1, 1, hidden_size}, data_types::f16, format::bfyx});
+    auto routing = engine.allocate_memory(layout{ov::Shape{1, 1, routed_count}, data_types::f16, format::bfyx});
+    auto indices = engine.allocate_memory(layout{ov::Shape{1, 1, routed_count}, data_types::i32, format::bfyx});
+    set_values(input, std::vector<ov::float16>(hidden_size, ov::float16(0.001F)));
+    set_values(routing, std::vector<ov::float16>(routed_count, ov::float16(1.0F / routed_count)));
+    net.set_input_data("hidden", input);
+    net.set_input_data("routing", routing);
+    net.set_input_data("indices", indices);
+    std::vector<int32_t> prime_ids(routed_count);
+    std::iota(prime_ids.begin(), prime_ids.end(), 0);
+
+    for (size_t ready = 1; ready < routed_count; ++ready) {
+        SCOPED_TRACE(ready);
+        auto demand_ids = prime_ids;
+        std::iota(demand_ids.begin() + ready, demand_ids.end(), static_cast<int32_t>(routed_count));
+        std::string timing_ns;
+        std::string output_bits;
+        for (size_t iteration = 0; iteration <= repetitions; ++iteration) {
+            set_values(indices, prime_ids);
+            net.execute();
+            stream.finish();
+            set_values(indices, demand_ids);
+            stream.finish();
+
+            const auto hits = perf->gpu_hits.load();
+            const auto misses = perf->gpu_misses.load();
+            const auto fallbacks = perf->batched_fallbacks.load();
+            const auto start = std::chrono::steady_clock::now();
+            const auto outputs = net.execute();
+            stream.finish();
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            ASSERT_EQ(perf->gpu_hits.load() - hits, ready);
+            ASSERT_EQ(perf->gpu_misses.load() - misses, routed_count - ready);
+            ASSERT_EQ(perf->batched_fallbacks.load(), fallbacks);
+            if (iteration > 0) {
+                timing_ns += std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()) + ',';
+            }
+            auto output = outputs.at("moe").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> result(output, stream);
+            std::string current_bits;
+            for (size_t channel = 0; channel < hidden_size; ++channel) {
+                ASSERT_TRUE(std::isfinite(static_cast<float>(result[channel])));
+                current_bits += std::to_string(result[channel].to_bits()) + ',';
+            }
+            if (iteration == 0) {
+                output_bits = std::move(current_bits);
+            } else {
+                ASSERT_EQ(current_bits, output_bits);
+            }
+        }
+        RecordProperty("ready_" + std::to_string(ready) + "_timing_ns", timing_ns);
+        RecordProperty("ready_" + std::to_string(ready) + "_output_bits", output_bits);
+    }
+}
 
 // The expert slots are bound to the first network that executes; another network of the program fails explicitly
 TEST_F(moe_3gemm_offload_streams, second_network_is_rejected) {

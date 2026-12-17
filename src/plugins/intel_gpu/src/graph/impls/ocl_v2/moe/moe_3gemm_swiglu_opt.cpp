@@ -26,6 +26,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <array>
 #    include <chrono>
 #    include <cstdint>
+#    include <cstdlib>
 #    include <fstream>
 #    include <initializer_list>
 #    include <iostream>
@@ -807,6 +808,7 @@ public:
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+    memory::ptr _ready_expert_index_buffer;
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
@@ -922,7 +924,8 @@ public:
                                 typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                 scratch_buffers& scratch,
                                 size_t topk_count,
-                                bool& needs_fallback) {
+                                bool& needs_fallback,
+                                const std::function<void(const memory::ptr&)>& enqueue_ready = {}) {
         if (!_weight_provider->is_offloaded()) {
             needs_fallback = false;
             return;
@@ -932,7 +935,38 @@ public:
         std::vector<uint32_t> expert_ids(topk_count);
         scratch.topk_id->copy_to(stream, expert_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
 
-        auto lease = _weight_provider->try_acquire_simultaneous(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        auto& engine = instance.get_network().get_engine();
+        const size_t topk_bytes = topk_count * sizeof(int32_t);
+        const auto upload_indices = [&](memory::ptr& buffer, const std::vector<int32_t>& values) {
+            if (!buffer || buffer->size() < topk_bytes) {
+                auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
+                buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+            }
+            buffer->copy_from(stream, values.data(), 0, 0, topk_bytes, true);
+        };
+        auto inputs = get_routed_inputs(instance);
+        auto slots = get_slot_views(instance);
+        std::vector<int32_t> pending;
+        std::optional<moe::ExpertSlotLease> lease;
+        if (enqueue_ready) {
+            lease = static_cast<OffloadExpertWeightProvider&>(*_weight_provider)
+                        .try_acquire_simultaneous(expert_ids, inputs, slots, stream, [&](const auto& assigned, const auto& misses) {
+                            std::vector<int32_t> ready(topk_count, -1);
+                            pending.resize(topk_count, -1);
+                            for (size_t pair = 0; pair < topk_count; ++pair) {
+                                const auto slot = assigned[pair];
+                                const bool missing = std::any_of(misses.begin(), misses.end(), [slot](const auto& miss) {
+                                    return miss.second == slot;
+                                });
+                                (missing ? pending : ready)[pair] = static_cast<int32_t>(slot);
+                            }
+                            upload_indices(_ready_expert_index_buffer, ready);
+                            enqueue_ready(_ready_expert_index_buffer);
+                            stream.flush();
+                        });
+        } else {
+            lease = _weight_provider->try_acquire_simultaneous(expert_ids, inputs, slots, stream);
+        }
         if (!lease) {
             if (auto* perf = moe_otd::get_perf_counters()) {
                 perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -942,17 +976,13 @@ public:
         }
 
         // Write remapped slot IDs to GPU buffer
-        auto& engine = instance.get_network().get_engine();
-        const size_t topk_bytes = topk_count * sizeof(uint32_t);
-        if (!_expert_index_buffer || _expert_index_buffer->size() < topk_bytes) {
-            auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
-            _expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+        if (pending.empty()) {
+            pending.resize(lease->size());
+            std::transform(lease->begin(), lease->end(), pending.begin(), [](size_t slot) {
+                return static_cast<int32_t>(slot);
+            });
         }
-        std::vector<uint32_t> slots_u32(lease->size());
-        for (size_t i = 0; i < lease->size(); i++) {
-            slots_u32[i] = static_cast<uint32_t>((*lease)[i]);
-        }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        upload_indices(_expert_index_buffer, pending);
         scratch._expert_index_buffer = _expert_index_buffer;
 
         set_otd_weight_pointers(instance, scratch);
@@ -1966,11 +1996,6 @@ public:
 
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
 
-        auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
-        if (!batch_mem_ptr) {
-            return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
-        }
-
         // gate
         const auto& mlp_gate_wei_mem = scratch.moe_fusion_wei_addr.weight[0];
         const auto& mlp_gate_scale_mem = scratch.moe_fusion_wei_addr.scale[0];
@@ -2014,25 +2039,25 @@ public:
         GPU_DEBUG_TRACE_DETAIL << "\nexec_batched_gemv(): token_num=" << token_num << ", max_topk=" << max_topk << ", has_shared=" << _has_shared_expert
                                << std::endl;
 
-        {
+        const auto enqueue_pass = [&](const std::vector<event::ptr>& dependencies, const memory::ptr& indices, size_t pairs, bool signal_completion) {
             // scratch.up = up(x) * silu(gate(x)) for all (token, expert) pairs
             std::vector<memory::ptr> args_gate_up =
-                {batch_mem_ptr, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
+                {indices, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
             if (_has_shared_expert) {
                 args_gate_up.insert(args_gate_up.end(), extra_args_gate_up.begin(), extra_args_gate_up.end());
             }
             args_gate_up.push_back(hidden_states_mem_ptr);
 
-            auto ret_event = execute_stage(events,
+            auto ret_event = execute_stage(dependencies,
                                            instance,
                                            *stage_gate_up,
                                            args_gate_up,
                                            {scratch.up},
-                                           {token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
+                                           {pairs, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
                                            {1, subgroup_size, SUBGROUP_NUM});
 
             // scratch.y = down(scratch.up) * routing_weight for all (token, expert) pairs
-            std::vector<memory::ptr> args_down = {batch_mem_ptr, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
+            std::vector<memory::ptr> args_down = {indices, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
             if (_has_shared_expert) {
                 args_down.insert(args_down.end(), extra_args_down.begin(), extra_args_down.end());
             }
@@ -2046,12 +2071,31 @@ public:
                                       *stage_down,
                                       args_down,
                                       {scratch.y},
-                                      {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
-                                      {1, subgroup_size, SUBGROUP_NUM});
+                                      {pairs, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
+                                      {1, subgroup_size, SUBGROUP_NUM},
+                                      signal_completion);
 
-            ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+            return ret_event;
+        };
+        static const bool split_pass = [] {
+            const auto* value = std::getenv("MOE_SPLIT_PASS");
+            return value && std::string_view(value) == "1";
+        }();
+        memory::ptr batch_mem_ptr;
+        if (split_pass && token_num == 1 && _weight_provider->is_offloaded()) {
+            bool needs_fallback = false;
+            on_before_batched_gemv(stream, instance, scratch, static_cast<size_t>(max_topk), needs_fallback, [&](const memory::ptr& ready) {
+                ret = enqueue_pass(events, ready, static_cast<size_t>(max_topk), true);
+            });
+            batch_mem_ptr = needs_fallback ? nullptr : scratch._expert_index_buffer;
+        } else {
+            batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         }
-        return ret;
+        if (!batch_mem_ptr) {
+            return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+        }
+        const auto all_experts = enqueue_pass(ret ? std::vector<event::ptr>{ret} : events, batch_mem_ptr, token_num * compute_experts, false);
+        return exec_batched_gemv_reduce(all_experts, instance, scratch, token_num);
     }
 
     // Experts of a batched GEMV path: the topk ids, or their remapped slots once OTD leased them. nullptr if they
