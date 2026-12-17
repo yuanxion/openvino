@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <intel_gpu/primitives/data.hpp>
@@ -66,7 +67,8 @@ protected:
                             size_t expert_count = experts,
                             size_t routed_count = top_k,
                             size_t hidden_size = hidden,
-                            size_t intermediate_size = hidden) {
+                            size_t intermediate_size = hidden,
+                            const std::filesystem::path& existing_file = {}) {
         auto& engine = get_test_engine();
         auto& stream = get_test_stream();
         const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
@@ -78,9 +80,12 @@ protected:
         topo.add(input_layout("indices", layout{ov::Shape{1, tokens, routed_count}, data_types::i32, format::bfyx}));
         std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
 
-        weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + ".bin");
-        std::ofstream file(weights_path, std::ios::binary);
-        OPENVINO_ASSERT(file.is_open());
+        std::ofstream file;
+        if (existing_file.empty()) {
+            weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + ".bin");
+            file.open(weights_path, std::ios::binary);
+            OPENVINO_ASSERT(file.is_open());
+        }
         std::vector<size_t> offsets(moe_3gemm_fused_compressed::serialized_weight_offset_count);
         size_t file_offset = 0;
         const auto pack = [is_u4](uint8_t value) {
@@ -97,6 +102,17 @@ protected:
                     const auto type = kind == 1 ? data_types::f16 : weight_type;
                     const ov::Shape shape = kind == 0 ? ov::Shape{count, output_size, groups, hidden} : ov::Shape{count, output_size, groups};
                     const layout full_layout{shape, type, format::bfyx};
+                    const std::string name = "weight_" + std::to_string(part) + "_" + std::to_string(projection) + "_" + std::to_string(kind);
+                    if (!existing_file.empty() && routed && kind == 0 && capacity > 0) {
+                        offsets[projection] = file_offset;
+                        file_offset += full_layout.bytes_count();
+                        auto slot_shape = shape;
+                        slot_shape[0] = capacity;
+                        auto slot = engine.allocate_memory(layout{slot_shape, type, format::bfyx}, slot_type, false);
+                        topo.add(data(name, engine.reinterpret_buffer(*slot, full_layout), true));
+                        inputs.emplace_back(name);
+                        continue;
+                    }
                     auto full = engine.allocate_memory(full_layout);
                     if (kind == 1) {
                         const size_t scales_per_expert = output_size * groups;
@@ -117,7 +133,6 @@ protected:
                         set_values(full, bytes);
                     }
                     stream.finish();
-                    const std::string name = "weight_" + std::to_string(part) + "_" + std::to_string(projection) + "_" + std::to_string(kind);
                     if (routed && kind == 0 && capacity > 0) {
                         offsets[projection] = file_offset;
                         mem_lock<uint8_t, mem_lock_type::read> bytes(full, stream);
@@ -135,8 +150,12 @@ protected:
                 }
             }
         }
-        file.close();
-        OPENVINO_ASSERT(!file.fail());
+        if (file.is_open()) {
+            file.close();
+            OPENVINO_ASSERT(!file.fail());
+        } else {
+            OPENVINO_ASSERT(std::filesystem::file_size(existing_file) == file_offset, "Unexpected split-pass weight file size");
+        }
         if (shared) {
             auto scalar = engine.allocate_memory(layout{ov::PartialShape{1, hidden_size}, data_types::f16, format::bfyx});
             set_values(scalar, std::vector<ov::float16>(hidden_size, ov::float16(0)));
@@ -153,7 +172,7 @@ protected:
         config.num_shared_expert = shared ? 1 : 0;
         config.has_zp = true;
         config.out_type = data_types::f16;
-        topo.add(moe_3gemm_fused_compressed("moe", inputs, config, offsets, weights_path, capacity));
+        topo.add(moe_3gemm_fused_compressed("moe", inputs, config, offsets, existing_file.empty() ? weights_path : existing_file, capacity));
         return topo;
     }
 
@@ -256,6 +275,71 @@ TEST_P(moe_3gemm_offload_fallback, one_slot_matches_reference) {
 class moe_3gemm_offload_streams : public moe_3gemm_offload_fallback {};
 
 class moe_3gemm_offload_split_perf : public moe_3gemm_offload_fallback {};
+
+class moe_3gemm_offload_split_cold : public moe_3gemm_offload_split_perf {};
+
+TEST_P(moe_3gemm_offload_split_cold, cold_file_mixed_route) {
+    auto& engine = get_test_engine();
+    auto* perf = ov::intel_gpu::ocl::moe_otd::get_perf_counters();
+    const auto* file = std::getenv("MOE_SPLIT_COLD_WEIGHTS");
+    if (!file || !perf || !engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Requires MOE_SPLIT_COLD_WEIGHTS, MOE_OTD_PERF_LOG, and GPU immad support";
+    }
+    constexpr size_t routed_count = 16, expert_count = 32;
+    const auto [tokens, is_u4, shared, ready] = GetParam();
+    constexpr size_t hidden_size = 8192, intermediate_size = 4096;
+    network net(engine, build_topology(tokens, is_u4, shared, routed_count, expert_count, routed_count, hidden_size, intermediate_size, file), get_config());
+    auto& stream = net.get_stream();
+    auto input = engine.allocate_memory(layout{ov::Shape{1, 1, hidden_size}, data_types::f16, format::bfyx});
+    auto routing = engine.allocate_memory(layout{ov::Shape{1, 1, routed_count}, data_types::f16, format::bfyx});
+    auto indices = engine.allocate_memory(layout{ov::Shape{1, 1, routed_count}, data_types::i32, format::bfyx});
+    set_values(input, std::vector<ov::float16>(hidden_size, ov::float16(0.0001F)));
+    set_values(routing, std::vector<ov::float16>(routed_count, ov::float16(1.0F / routed_count)));
+    net.set_input_data("hidden", input);
+    net.set_input_data("routing", routing);
+    net.set_input_data("indices", indices);
+    std::vector<int32_t> ids(routed_count);
+    for (size_t pair = 0; pair < routed_count; ++pair) {
+        ids[pair] = static_cast<int32_t>(2 * pair);
+    }
+    set_values(indices, ids);
+    net.execute();
+    stream.finish();
+    for (size_t pair = ready; pair < routed_count; ++pair) {
+        ++ids[pair];
+    }
+    set_values(indices, ids);
+    stream.finish();
+    const auto hits = perf->gpu_hits.load();
+    const auto misses = perf->gpu_misses.load();
+    const auto loads = perf->tensor_load_count.load();
+    const auto fallbacks = perf->batched_fallbacks.load();
+    const auto start = std::chrono::steady_clock::now();
+    const auto outputs = net.execute();
+    stream.finish();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    ASSERT_EQ(perf->gpu_hits.load() - hits, ready);
+    ASSERT_EQ(perf->gpu_misses.load() - misses, routed_count - ready);
+    ASSERT_EQ(perf->tensor_load_count.load() - loads, 3 * (routed_count - ready));
+    ASSERT_EQ(perf->batched_fallbacks.load(), fallbacks);
+    RecordProperty("mixed_route_ns", std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()));
+    auto output = outputs.at("moe").get_memory();
+    mem_lock<ov::float16, mem_lock_type::read> result(output, stream);
+    std::string bits;
+    for (size_t channel = 0; channel < hidden_size; ++channel) {
+        ASSERT_TRUE(std::isfinite(static_cast<float>(result[channel])));
+        bits += std::to_string(result[channel].to_bits()) + ',';
+    }
+    RecordProperty("mixed_route_fp16_bits", bits);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ready_count,
+    moe_3gemm_offload_split_cold,
+    ::testing::Combine(::testing::Values(size_t{1}), ::testing::Values(true), ::testing::Values(false), ::testing::Range(size_t{0}, size_t{17})),
+    [](const auto& info) {
+        return "ready_" + std::to_string(std::get<3>(info.param));
+    });
 
 TEST_F(moe_3gemm_offload_split_perf, top16_ready_sweep) {
     auto& engine = get_test_engine();

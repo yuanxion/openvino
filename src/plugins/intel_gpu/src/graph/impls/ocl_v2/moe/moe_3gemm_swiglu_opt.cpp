@@ -27,6 +27,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <chrono>
 #    include <cstdint>
 #    include <cstdlib>
+#    include <cstring>
 #    include <fstream>
 #    include <initializer_list>
 #    include <iostream>
@@ -937,12 +938,18 @@ public:
 
         auto& engine = instance.get_network().get_engine();
         const size_t topk_bytes = topk_count * sizeof(int32_t);
+        const bool write_host_indices =
+            enqueue_ready && engine.runtime_type() == runtime_types::ocl && engine.get_device_info().dev_type == device_type::integrated_gpu;
         const auto upload_indices = [&](memory::ptr& buffer, const std::vector<int32_t>& values) {
             if (!buffer || buffer->size() < topk_bytes) {
                 auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
                 buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
             }
-            buffer->copy_from(stream, values.data(), 0, 0, topk_bytes, true);
+            if (write_host_indices) {
+                std::memcpy(buffer->buffer_ptr(), values.data(), topk_bytes);
+            } else {
+                buffer->copy_from(stream, values.data(), 0, 0, topk_bytes, true);
+            }
         };
         auto inputs = get_routed_inputs(instance);
         auto slots = get_slot_views(instance);
